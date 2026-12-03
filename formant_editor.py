@@ -3667,13 +3667,14 @@ class SpectrogramCanvas(QWidget):
             self._wave_fill_neg.setData([], [])
             self._wave_fill.setVisible(False)
         else:
-            # Min/max envelope downsampling
-            chunk_size = n_vis // target_chunks
-            n_usable = chunk_size * target_chunks
-            reshaped = vis_samples[:n_usable].reshape(target_chunks, chunk_size)
-            env_min = reshaped.min(axis=1)
-            env_max = reshaped.max(axis=1)
-            chunk_times = (i_start + (np.arange(target_chunks) + 0.5) * chunk_size) / sr
+            # Min/max envelope over chunks that cover every visible sample;
+            # the last chunk may be shorter than the rest.
+            chunk_size = -(-n_vis // target_chunks)
+            starts = np.arange(0, n_vis, chunk_size)
+            env_min = np.minimum.reduceat(vis_samples, starts)
+            env_max = np.maximum.reduceat(vis_samples, starts)
+            ends = np.append(starts[1:], n_vis)
+            chunk_times = (i_start + (starts + ends - 1) / 2.0) / sr
 
             self._wave_fill_pos.setData(chunk_times, env_max)
             self._wave_fill_neg.setData(chunk_times, env_min)
