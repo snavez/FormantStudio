@@ -128,11 +128,10 @@ class TestPraatEquivalence:
                     assert result_val == pytest.approx(praat_val, rel=1e-6), \
                         f"F{f_idx+1} frame {t_idx}: expected {praat_val}, got {result_val}"
 
-    def test_extraction_ignores_n_formants(self, vowel_sound):
-        # n_formants is accepted for backwards compatibility but ignored:
-        # all 5 tracks are always extracted so the display dropdown can
+    def test_extraction_always_has_5_tracks(self, vowel_sound):
+        # All 5 tracks are always extracted so the display dropdown can
         # switch without re-analysis (display_n_formants controls rendering)
-        result = extract_formants_from_praat(vowel_sound, n_formants=3)
+        result = extract_formants_from_praat(vowel_sound)
         assert result.n_formants == 5
         assert result.values.shape[0] == 5
         # F1 should have some non-NaN values
@@ -141,7 +140,7 @@ class TestPraatEquivalence:
         assert np.any(~np.isnan(result.values[3]))
 
     def test_extraction_5_formants(self, vowel_sound):
-        result = extract_formants_from_praat(vowel_sound, n_formants=5)
+        result = extract_formants_from_praat(vowel_sound)
         # At least F1–F3 should have some data
         for f in range(3):
             assert np.any(~np.isnan(result.values[f])), f"F{f+1} has no data"
@@ -304,8 +303,78 @@ class TestRegressions:
         result = extract_formants_from_praat(vowel_sound, time_step=0.0)
         assert result.n_frames > 0
 
-    def test_n_formants_is_float(self, vowel_sound):
-        # Parselmouth expects float for max_number_of_formants
-        # This should not raise a TypeError
-        result = extract_formants_from_praat(vowel_sound, n_formants=3)
-        assert isinstance(result, FormantData)
+
+
+# ===================================================================
+# Edge padding — tracks reach the file edges, padding never leaks out
+# ===================================================================
+
+PAD = 0.030
+
+
+class TestEdgePadding:
+
+    def test_unpadded_tracks_stop_short_of_edges(self, vowel_sound):
+        result = extract_formants_from_praat(vowel_sound)
+        assert result.times[0] > 0.020
+        assert vowel_sound.xmax - result.times[-1] > 0.020
+
+    def test_padded_tracks_reach_edges(self, vowel_sound):
+        result = extract_formants_from_praat(vowel_sound, edge_padding=PAD)
+        assert result.times[0] - vowel_sound.xmin <= result.time_step
+        assert vowel_sound.xmax - result.times[-1] <= result.time_step
+
+    def test_padded_edge_frames_have_values(self, vowel_sound):
+        result = extract_formants_from_praat(vowel_sound, edge_padding=PAD)
+        assert not np.isnan(result.values[0, 0])
+        assert not np.isnan(result.values[0, -1])
+
+    def test_padded_frames_lie_within_recording(self, vowel_sound):
+        result = extract_formants_from_praat(vowel_sound, edge_padding=PAD)
+        assert result.times.min() >= vowel_sound.xmin
+        assert result.times.max() <= vowel_sound.xmax
+        assert result.values.shape == (5, result.n_frames)
+
+    def test_padded_frames_respect_nonzero_start_time(self, vowel_sound):
+        part = vowel_sound.extract_part(
+            0.1, 0.4, parselmouth.WindowShape.RECTANGULAR, 1.0, True)
+        result = extract_formants_from_praat(part, edge_padding=PAD)
+        assert result.times.min() >= 0.1
+        assert result.times.max() <= 0.4
+        assert result.times[0] - 0.1 <= result.time_step
+
+    def test_padding_keeps_time_step(self, vowel_sound):
+        plain = extract_formants_from_praat(vowel_sound)
+        padded = extract_formants_from_praat(vowel_sound, edge_padding=PAD)
+        assert padded.time_step == pytest.approx(plain.time_step)
+        assert padded.n_frames > plain.n_frames
+
+    def test_padding_leaves_input_sound_untouched(self, vowel_sound):
+        before = vowel_sound.values.copy()
+        extract_formants_from_praat(vowel_sound, edge_padding=PAD)
+        assert vowel_sound.xmin == 0.0
+        assert vowel_sound.duration == pytest.approx(0.5, abs=1e-4)
+        npt.assert_array_equal(vowel_sound.values, before)
+
+    def test_padded_interior_matches_unpadded(self, vowel_sound):
+        plain = extract_formants_from_praat(vowel_sound)
+        padded = extract_formants_from_praat(vowel_sound, edge_padding=PAD)
+        mid = (plain.times > 0.1) & (plain.times < 0.4)
+        interp = np.interp(plain.times[mid], padded.times, padded.values[0])
+        npt.assert_allclose(interp, plain.values[0, mid], rtol=0.02)
+
+    def test_padding_works_for_stereo(self, vowel_sound):
+        stereo = parselmouth.Sound(
+            np.vstack([vowel_sound.values[0], vowel_sound.values[0]]),
+            sampling_frequency=vowel_sound.sampling_frequency)
+        result = extract_formants_from_praat(stereo, edge_padding=PAD)
+        assert result.times[0] <= result.time_step
+
+    def test_zero_padding_matches_praat(self, vowel_sound):
+        praat_times = np.array(vowel_sound.to_formant_burg().xs())
+        result = extract_formants_from_praat(vowel_sound, edge_padding=0.0)
+        npt.assert_array_almost_equal(result.times, praat_times)
+
+    def test_negative_padding_rejected(self, vowel_sound):
+        with pytest.raises(ValueError):
+            extract_formants_from_praat(vowel_sound, edge_padding=-0.01)

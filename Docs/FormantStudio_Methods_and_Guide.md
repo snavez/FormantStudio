@@ -75,8 +75,20 @@ data complete.
 | Pre-emphasis (Hz) | 50 | 1–200 | High-frequency boost before LPC, standard for lifting upper formants. |
 | Time step (s) | auto (0) | — | Frame hop. `0` = Praat default (25% of window length). |
 | Show formants | F1–F3 | F1–F1 … F1–F5 | Display/export count only; all 5 are always computed. |
+| Pad edges with 30 ms silence | off | on/off | Lets tracks reach the file edges (see below). Re-analyses when ticked or unticked. |
 
 These are set in the control panel and applied via **Re-analyse Formants**.
+
+**Edge padding.** Praat only places a frame where its whole analysis window fits inside the
+sound. The window is Gaussian and twice the stated length, so with the default 0.025 s the
+tracks stop about 28 ms short of each end of the file. If speech runs right up to the edges,
+tick **Pad edges with 30 ms silence**. The formant analysis and the spectrogram then run on a
+copy of the sound with 30 ms of silence before and after it, and any frame that lands in that
+silence is discarded, so both reach the file edges.
+Every stored, saved and exported frame lies inside the original recording, and the recording
+itself is never changed. Frames within about one window length of an edge are estimated
+partly from the silence, so check them by hand. Batch builds that have no saved `.formants`
+file for a recording analyse it without padding.
 
 ### 3.3 Manual editing
 

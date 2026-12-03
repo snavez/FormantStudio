@@ -75,6 +75,7 @@ MAX_FORMANT_HZ = 5500.0        # Default max formant frequency (Hz)
 DEFAULT_WINDOW_LENGTH = 0.025  # 25 ms — Praat default
 DEFAULT_TIME_STEP = 0.0       # 0 = auto (Praat default: 25% of window length)
 DEFAULT_PRE_EMPHASIS = 50.0    # Hz — Praat default
+EDGE_PADDING_S = 0.030         # silence added at each end when edge padding is on
 
 # Spectral-moment analysis (consonant / fricative / burst spectra)
 DEFAULT_SPECTRAL_WINDOW_MS = 25.0   # fixed-mode analysis window length (ms)
@@ -797,19 +798,42 @@ def _parse_textgrid_tokens(tokens):
 # Extract formant data from Praat Formant object
 # ---------------------------------------------------------------------------
 
-def extract_formants_from_praat(sound, n_formants=5, max_formant=5500.0,
+def _pad_with_silence(sound, padding):
+    """Return *sound* with *padding* seconds of silence added at each end.
+
+    The silence sits before ``sound.xmin`` and after ``sound.xmax``, so the
+    recording keeps its own time coordinates inside the padded sound.
+    """
+    n_pad = int(round(padding * sound.sampling_frequency))
+    silence = np.zeros((sound.values.shape[0], n_pad))
+    return parselmouth.Sound(
+        np.hstack([silence, sound.values, silence]),
+        sampling_frequency=sound.sampling_frequency,
+        start_time=sound.xmin - n_pad / sound.sampling_frequency,
+    )
+
+
+def extract_formants_from_praat(sound, max_formant=5500.0,
                                  window_length=0.025, time_step=0.0,
-                                 pre_emphasis=50.0):
+                                 pre_emphasis=50.0, edge_padding=0.0):
     """
     Run Praat's Burg formant analysis and return a FormantData object.
 
     Always requests 5 formants from Praat so that all tracks are available
-    for display regardless of the current dropdown setting.  The *n_formants*
-    parameter is accepted for backwards compatibility but ignored — the
-    display_n_formants attribute on SpectrogramCanvas controls how many
+    for display; display_n_formants on SpectrogramCanvas controls how many
     tracks are rendered.
+
+    Praat only places a frame where its whole analysis window fits inside
+    the sound, which leaves roughly one *window_length* untracked at each
+    end.  A positive *edge_padding* (seconds) analyses the sound with that
+    much silence added at each end, so frames reach the recording's edges.
+    Frames falling in the padding are dropped: every returned time lies
+    within the recording, and edge frames are estimated partly from silence.
     """
-    formant_obj = sound.to_formant_burg(
+    if edge_padding < 0:
+        raise ValueError(f"edge_padding must be >= 0, got {edge_padding}")
+    analysed = _pad_with_silence(sound, edge_padding) if edge_padding else sound
+    formant_obj = analysed.to_formant_burg(
         time_step=time_step if time_step > 0 else None,
         max_number_of_formants=5.0,
         maximum_formant=max_formant,
@@ -817,15 +841,16 @@ def extract_formants_from_praat(sound, n_formants=5, max_formant=5500.0,
         pre_emphasis_from=max(pre_emphasis, 1.0),
     )
 
-    n_frames = formant_obj.n_frames
-    times = np.array(formant_obj.xs())
+    all_times = np.array(formant_obj.xs())
 
     # Compute actual time step from first two frames (if available)
-    if n_frames >= 2:
-        actual_time_step = times[1] - times[0]
+    if len(all_times) >= 2:
+        actual_time_step = all_times[1] - all_times[0]
     else:
         actual_time_step = window_length * 0.25  # Praat default
 
+    times = all_times[(all_times >= sound.xmin) & (all_times <= sound.xmax)]
+    n_frames = len(times)
     values = np.full((5, n_frames), np.nan)  # Always store 5 slots
     for f_idx in range(5):
         for t_idx in range(n_frames):
@@ -2974,6 +2999,7 @@ class SpectrogramCanvas(QWidget):
         self._spec_db = None        # cached 10*log10(spectrogram_data)
         self.spec_times = None
         self.spec_freqs = None
+        self._spec_cell = None      # (seconds, Hz) covered by one spectrogram pixel
         # Backing field: the property setter drops the edit history, and
         # there is none to drop before the stacks below exist.
         self._formant_data = None
@@ -2987,6 +3013,9 @@ class SpectrogramCanvas(QWidget):
         self.brightness = 0.0  # offset in dB
         self.max_freq = DEFAULT_SPEC_MAX_FREQ
         self.spec_window_length = DEFAULT_SPEC_WINDOW
+        # Seconds of silence the spectrogram and formant analyses see beyond
+        # each end of the recording, so their frames reach its edges.
+        self.edge_padding = 0.0
         self.show_formants = True
         self.display_n_formants = DEFAULT_NUM_FORMANTS
 
@@ -3335,22 +3364,31 @@ class SpectrogramCanvas(QWidget):
         self._setup_axes()
 
     def _compute_spectrogram(self):
-        """Compute spectrogram using Praat."""
+        """Compute spectrogram using Praat.
+
+        With *edge_padding* set, the analysis runs on the recording padded
+        with silence and keeps only the frames inside the recording.
+        """
         if self.sound is None:
             return
-        spec_obj = self.sound.to_spectrogram(
+        analysed = (_pad_with_silence(self.sound, self.edge_padding)
+                    if self.edge_padding else self.sound)
+        spec_obj = analysed.to_spectrogram(
             window_length=self.spec_window_length,
             maximum_frequency=self.max_freq,
             time_step=0.002,
             frequency_step=20.0,
         )
-        self.spectrogram_data = spec_obj.values  # shape: (n_freq, n_time)
+        times = np.array(spec_obj.xs())
+        inside = (times >= self.sound.xmin) & (times <= self.sound.xmax)
+        self.spectrogram_data = spec_obj.values[:, inside]  # (n_freq, n_time)
+        self._spec_cell = (spec_obj.dx, spec_obj.dy)
         # Cache the dB conversion — doing 10*log10 over the visible slice on
         # every render dominates scroll/zoom cost.
         self._spec_db = (10.0 * np.log10(self.spectrogram_data + 1e-20)
                          ).astype(np.float32)
         self.spec_freqs = np.array(spec_obj.ys())
-        self.spec_times = np.array(spec_obj.xs())
+        self.spec_times = times[inside]
 
     @property
     def formant_data(self):
@@ -3570,17 +3608,12 @@ class SpectrogramCanvas(QWidget):
                 # ImageItem expects (width, height) = (n_time, n_freq)
                 self._spec_image.setImage(img.T, autoLevels=False)
 
-                # Position: translate to (t0, f0), scale to fill time/freq range
-                t0 = vis_times[0]
-                f0 = self.spec_freqs[0] if len(self.spec_freqs) > 0 else 0
-                n_time = img.shape[1]
-                n_freq = img.shape[0]
-                dt = (vis_times[-1] - vis_times[0]) if n_time > 1 else 1.0
-                df = (self.spec_freqs[-1] - self.spec_freqs[0]) if n_freq > 1 else self.max_freq
-
+                # Each pixel is one analysis cell centred on its frame time
+                # and frequency bin.
+                dt, df = self._spec_cell
                 tr = QTransform()
-                tr.translate(t0, f0)
-                tr.scale(dt / max(n_time, 1), df / max(n_freq, 1))
+                tr.translate(vis_times[0] - dt / 2, self.spec_freqs[0] - df / 2)
+                tr.scale(dt, df)
                 self._spec_image.setTransform(tr)
                 self._spec_image.setVisible(True)
             else:
@@ -5425,6 +5458,18 @@ class ControlPanel(QWidget):
             "Pre-emphasis (Hz)", 1, 200, int(DEFAULT_PRE_EMPHASIS), fmt_layout
         )
 
+        self.edge_padding_cb = QCheckBox(
+            f"Pad edges with {int(EDGE_PADDING_S * 1000)} ms silence")
+        self.edge_padding_cb.setToolTip(
+            "Analyse with silence added before and after the recording so "
+            "the spectrogram and formant tracks reach the file edges.\n"
+            "The silence is never shown, saved or exported: only frames "
+            "inside the recording are kept.\n"
+            "Frames near the edges are estimated partly from the silence — "
+            "check them by hand."
+        )
+        fmt_layout.addWidget(self.edge_padding_cb)
+
         # Re-analyse button
         self.reanalyse_btn = QPushButton("Re-analyse Formants")
         fmt_layout.addWidget(self.reanalyse_btn)
@@ -5433,7 +5478,8 @@ class ControlPanel(QWidget):
         self.fmt_defaults_btn.setToolTip(
             f"Max Formant: {int(MAX_FORMANT_HZ)} Hz, "
             f"Window: {DEFAULT_WINDOW_LENGTH} s, "
-            f"Pre-emphasis: {int(DEFAULT_PRE_EMPHASIS)} Hz"
+            f"Pre-emphasis: {int(DEFAULT_PRE_EMPHASIS)} Hz, "
+            "Edge padding: off"
         )
         fmt_layout.addWidget(self.fmt_defaults_btn)
 
@@ -9463,6 +9509,7 @@ class MainWindow(QMainWindow):
 
         # Pre-emphasis -> re-analyse on release
         ctrl.contrast_slider.sliderReleased.connect(self._on_preemphasis_changed)
+        ctrl.edge_padding_cb.clicked.connect(self._on_edge_padding_clicked)
 
         # Show formants dropdown -> update display
         ctrl.num_formants_combo.currentIndexChanged.connect(
@@ -11091,14 +11138,12 @@ class MainWindow(QMainWindow):
             return
 
         ctrl = self.controls
-        n_formants = ctrl.num_formants_combo.currentData()
-
         self.canvas.formant_data = extract_formants_from_praat(
             self.canvas.sound,
-            n_formants=n_formants,
             max_formant=ctrl.max_formant_spin.value(),
             window_length=ctrl.window_length_spin.value(),
             pre_emphasis=ctrl.contrast_slider.value(),
+            edge_padding=self.canvas.edge_padding,
         )
 
     def _reanalyse_formants(self):
@@ -11220,7 +11265,10 @@ class MainWindow(QMainWindow):
         ctrl.max_formant_spin.setValue(MAX_FORMANT_HZ)
         ctrl.window_length_spin.setValue(DEFAULT_WINDOW_LENGTH)
         ctrl.contrast_slider.setValue(int(DEFAULT_PRE_EMPHASIS))
+        ctrl.edge_padding_cb.setChecked(False)
+        self.canvas.edge_padding = 0.0
         if self.canvas.sound is not None:
+            self.canvas._compute_spectrogram()
             self.status.showMessage("Re-analysing formants (defaults restored)...")
             QApplication.processEvents()
             self._run_formant_analysis()
@@ -11237,6 +11285,22 @@ class MainWindow(QMainWindow):
         self.canvas.render()
         self.status.showMessage(
             f"Pre-emphasis: {self.controls.contrast_slider.value()} Hz"
+        )
+
+    def _on_edge_padding_clicked(self, checked):
+        """Edge padding checkbox clicked — recompute spectrogram and formants."""
+        self.canvas.edge_padding = EDGE_PADDING_S if checked else 0.0
+        if self.canvas.sound is None:
+            return
+        self.status.showMessage("Re-analysing (edge padding changed)...")
+        QApplication.processEvents()
+        self.canvas._compute_spectrogram()
+        self._run_formant_analysis()
+        self.canvas.render()
+        self.status.showMessage(
+            f"Edge padding {'on' if checked else 'off'}: spectrogram and "
+            f"formant tracks {'reach' if checked else 'stop short of'} "
+            f"the file edges"
         )
 
     def _on_num_formants_display_changed(self, index):
